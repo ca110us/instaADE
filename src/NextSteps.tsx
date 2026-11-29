@@ -1,6 +1,7 @@
 import { useState } from "react";
-import { dismissNextStep, toErrorView } from "./api";
+import { dismissNextStep, openNextStepApp, toErrorView } from "./api";
 import AdeLogo from "./AdeLogo";
+import { adeName } from "./ades";
 import { copyText } from "./common";
 import type { Run } from "./common";
 import { Check, Copy } from "./icons";
@@ -57,7 +58,7 @@ export const stepText = (step: NextStepView): StepText | null => TEXT[step.ade]?
 /** Finds a step's block on the screen, such as to scroll a new one into view. */
 export const stepKey = (step: NextStepView) => `${step.sandboxId}:${step.ade}`;
 
-function NextStep({ step, text, run }: { step: NextStepView; text: StepText; run: Run }) {
+function NextStep({ step, text, app, run }: { step: NextStepView; text: StepText; app: string; run: Run }) {
   const [copied, setCopied] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const copy = (value: string) => {
@@ -95,6 +96,10 @@ function NextStep({ step, text, run }: { step: NextStepView; text: StepText; run
             {copied ? "Copied" : "Copy"}
           </button>
         )}
+        {/* An Install leaves an app that runs where it is: this brings it to the front. */}
+        <button className="btn sm" onClick={() => void run(() => openNextStepApp(step.ade))}>
+          Open {app}
+        </button>
         <button className="btn sm primary" onClick={() => void run(() => dismissNextStep(step.sandboxId, step.ade))}>
           Done
         </button>
@@ -113,7 +118,7 @@ export default function NextSteps({ state, id, run }: { state: AppState; id: str
   return (
     <div className="next-steps">
       {steps.map(({ step, text }) => (
-        <NextStep key={step.ade} step={step} text={text} run={run} />
+        <NextStep key={step.ade} step={step} text={text} app={adeName(state, step.ade)} run={run} />
       ))}
     </div>
   );

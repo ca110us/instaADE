@@ -260,6 +260,7 @@ pub fn run() {
             commands::dismiss_next_step,
             commands::hide_popover,
             commands::release_popover,
+            commands::open_next_step_app,
             commands::pause,
             commands::resume,
             commands::delete,

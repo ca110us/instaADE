@@ -41,6 +41,8 @@ export const refreshAdes = () => invoke<void>("refresh_t3");
 export const openInAde = (id: string, ade: AdeId) => invoke<void>("open_in_t3", { id, ade });
 /** Done on the next step in the ADE on the sandbox: it leaves state.nextSteps. */
 export const dismissNextStep = (id: string, ade: AdeId) => invoke<void>("dismiss_next_step", { id, ade });
+/** Open on a next step: Orca or Paseo comes to the front, Paradev opens its host setup. */
+export const openNextStepApp = (ade: AdeId) => invoke<void>("open_next_step_app", { ade });
 /** Hides the popover, also while a new next step holds it open. The steps stay. */
 export const hidePopover = () => invoke<void>("hide_popover");
 /** A new next step holds the popover open no more; it hides on blur again. */

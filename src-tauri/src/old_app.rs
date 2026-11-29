@@ -196,7 +196,7 @@ pub fn quit_running(identifier: &str, release: bool) -> Quit {
         let Some(running) = running_bundle() else {
             return Quit::NoneRuns;
         };
-        let apps: Vec<_> = macos::running_apps(identifier)
+        let apps: Vec<_> = crate::process::running_apps(identifier)
             .into_iter()
             .filter(|(bundle, _)| is_old_copy(bundle, identifier, &running))
             .collect();
@@ -262,8 +262,6 @@ mod macos {
     use std::os::unix::ffi::OsStringExt;
     use std::path::{Path, PathBuf};
 
-    use objc2::rc::Retained;
-    use objc2_app_kit::NSRunningApplication;
     use objc2_foundation::{NSFileManager, NSString, NSURL};
 
     use crate::process::{command, run_bounded};
@@ -304,19 +302,6 @@ mod macos {
         NSFileManager::defaultManager()
             .trashItemAtURL_resultingItemURL_error(&url, None)
             .map_err(|e| e.localizedDescription().to_string())
-    }
-
-    /// The running apps with `identifier`, each with its bundle, this process included.
-    pub fn running_apps(identifier: &str) -> Vec<(PathBuf, Retained<NSRunningApplication>)> {
-        let apps = NSRunningApplication::runningApplicationsWithBundleIdentifier(
-            &NSString::from_str(identifier),
-        );
-        apps.iter()
-            .filter_map(|app| {
-                let path = app.bundleURL()?.path()?;
-                Some((PathBuf::from(path.to_string()), app))
-            })
-            .collect()
     }
 
     /// Tells the user an old copy still runs and how to go on. The alert closes by itself

@@ -102,6 +102,12 @@ pub fn dismiss_next_step(core: Shared<'_>, id: String, ade: Ade) {
     core.dismiss_next_step(&id, ade);
 }
 
+/// Open on a next step: Orca or Paseo comes to the front, Paradev opens its host setup.
+#[tauri::command]
+pub async fn open_next_step_app(core: Shared<'_>, ade: Ade) -> Res<()> {
+    core.inner().clone().open_next_step_app(ade).await
+}
+
 /// Hides the popover at Escape, also while a next step holds it.
 #[tauri::command]
 pub fn hide_popover(app: AppHandle) {

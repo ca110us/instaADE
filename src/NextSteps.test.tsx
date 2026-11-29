@@ -165,3 +165,14 @@ test("next steps: leaving the screen that shows a step lets the popover hide on 
   await userEvent.click(screen.getByText("name-e"));
   expect(released()).toBe(2);
 });
+
+test("next steps: Open brings the ADE's app to the front, and the step stays", async () => {
+  show([paseo, paradev]);
+  const a = within(await screen.findByRole("region", { name: "Add instabox-dev-1 in Paseo" }));
+  await userEvent.click(a.getByRole("button", { name: "Open Paseo" }));
+  expect(invoke).toHaveBeenCalledWith("open_next_step_app", { ade: "paseo" });
+  const f = within(screen.getByRole("region", { name: "Set up the host in Paradev" }));
+  await userEvent.click(f.getByRole("button", { name: "Open Paradev" }));
+  expect(invoke).toHaveBeenCalledWith("open_next_step_app", { ade: "paradev" });
+  expect(invoke.mock.calls.filter((c) => c[0] === "dismiss_next_step")).toHaveLength(0);
+});

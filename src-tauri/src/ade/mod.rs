@@ -575,6 +575,52 @@ pub fn newest_app(
     found.into_iter().map(|(_, p)| p).find(|p| verify(p))
 }
 
+/// A check for a running app that takes longer counts as not running.
+const RUNS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Whether `ade`'s desktop app at `app` (what `Ade::locate` found) runs now as an app. macOS:
+/// a running app with the ADE's bundle identifier runs from that bundle. A program of the
+/// bundle that runs without being an app, such as Orca's helpers, `orca serve` or its CLI,
+/// does not count. Windows: `tasklist` lists a process with the name of that `.exe`. False
+/// when that cannot be read, so the app is started as before.
+pub fn app_runs(ade: Ade, app: &Path) -> bool {
+    if cfg!(target_os = "macos") {
+        let identifier = match ade {
+            Ade::Orca => orca::BUNDLE_ID,
+            Ade::Paseo => paseo::BUNDLE_ID,
+            _ => return false,
+        };
+        bundle_runs(app, &crate::process::running_bundles(identifier))
+    } else if cfg!(windows) {
+        let Some(image) = app.file_name().and_then(|n| n.to_str()) else {
+            return false;
+        };
+        let mut cmd = crate::process::command("tasklist");
+        cmd.args(["/FI", &format!("IMAGENAME eq {image}"), "/FO", "CSV", "/NH"]);
+        match crate::process::run_bounded(cmd, RUNS_TIMEOUT) {
+            Ok((Some(0), out, _)) => tasklist_has(&String::from_utf8_lossy(&out), image),
+            _ => false,
+        }
+    } else {
+        false
+    }
+}
+
+/// Whether `bundle` is one of `running`, the bundles of running apps, by its real path.
+pub fn bundle_runs(bundle: &Path, running: &[PathBuf]) -> bool {
+    let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    running.iter().any(|b| real(b) == real(bundle))
+}
+
+/// Whether `out`, what `tasklist /FO CSV /NH` printed, lists a process named `image`. With no
+/// match, tasklist prints one line of text and no row.
+pub fn tasklist_has(out: &str, image: &str) -> bool {
+    out.lines()
+        .filter_map(|l| l.trim().strip_prefix('"'))
+        .filter_map(|l| l.split_once('"'))
+        .any(|(name, _)| name.eq_ignore_ascii_case(image))
+}
+
 /// How an app's version sorts, by semver precedence: its numbers, then its pre-release as
 /// `semver::Prerelease` orders it (numeric identifiers as numbers, others as text, a release
 /// after its pre-releases). So `2.0.12` > `2.0.11`, `0.65.2.2` > `0.65.2` (cmux has four numbers),
@@ -773,6 +819,36 @@ mod tests {
         );
         assert_eq!(o.platforms(), &[Platform::MacOs, Platform::Windows]);
         assert_eq!(o.runs_here(), cfg!(any(target_os = "macos", windows)));
+    }
+
+    #[test]
+    fn an_app_runs_when_a_running_app_has_its_bundle() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("Orca.app");
+        std::fs::create_dir_all(&app).unwrap();
+        // The same bundle by another spelling of its path counts.
+        let real = app.canonicalize().unwrap();
+        assert!(bundle_runs(&app, std::slice::from_ref(&real)));
+        // Another copy of the app, or no running app: it does not run.
+        let other = dir.path().join("Other").join("Orca.app");
+        assert!(!bundle_runs(&app, &[other]));
+        assert!(!bundle_runs(&app, &[]));
+        // No running app has this test's bundle, and only Orca and Paseo are asked about.
+        assert!(!app_runs(Ade::Orca, &app));
+        assert!(!app_runs(Ade::Cmux, &app));
+    }
+
+    #[test]
+    fn tasklist_rows_name_the_running_programs() {
+        let rows = "\"Orca.exe\",\"4242\",\"Console\",\"1\",\"123,456 K\"\r\n\
+                    \"orca.exe\",\"4243\",\"Console\",\"1\",\"23,456 K\"\r\n";
+        assert!(tasklist_has(rows, "Orca.exe"));
+        assert!(tasklist_has(rows, "ORCA.EXE"));
+        assert!(!tasklist_has(rows, "Paseo.exe"));
+        // What tasklist prints when nothing matches.
+        let none = "INFO: No tasks are running which match the specified criteria.\r\n";
+        assert!(!tasklist_has(none, "Orca.exe"));
+        assert!(!tasklist_has("", "Orca.exe"));
     }
 
     #[test]

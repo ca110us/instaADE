@@ -68,6 +68,8 @@ pub type TerminalOpener = Arc<dyn Fn(&Path, &[String]) -> Result<(), String> + S
 pub type Locator = Arc<dyn Fn(Ade) -> Option<PathBuf> + Send + Sync>;
 /// Checks that the app at a path is the ADE's own (`Ade::verify`).
 pub type Verifier = Arc<dyn Fn(Ade, &Path) -> bool + Send + Sync>;
+/// Says whether an ADE's app at a path runs now (`ade::app_runs`).
+pub type Runs = Arc<dyn Fn(Ade, &Path) -> bool + Send + Sync>;
 /// Test only: called with the name of a step a flow reached.
 #[cfg(test)]
 type Hook = Arc<dyn Fn(&str) + Send + Sync>;
@@ -804,6 +806,8 @@ pub struct Core {
     /// `Ade::locate` and `Ade::verify`; a test puts its own in place.
     locate: Locator,
     verify: Verifier,
+    /// `ade::app_runs`; a test puts its own in place.
+    runs: Runs,
     /// The clipboard for secrets, which clears them a minute later; a test puts its own in
     /// place.
     clipboard: Arc<SecretClipboard>,
@@ -953,6 +957,7 @@ impl Core {
             terminal: Arc::new(|ssh: &Path, args: &[String]| ssh::open_in_terminal(ssh, args)),
             locate: Arc::new(Ade::locate),
             verify: Arc::new(|ade: Ade, app: &Path| ade.verify(app)),
+            runs: Arc::new(ade::app_runs),
             clipboard: Arc::new(SecretClipboard::system()),
             emit,
             home,
@@ -985,6 +990,15 @@ impl Core {
     fn with_apps(mut self, locate: Locator, verify: Verifier) -> Core {
         self.locate = locate;
         self.verify = verify;
+        // A test's app does not run, whatever runs on the computer that runs the test.
+        self.runs = Arc::new(|_, _| false);
+        self
+    }
+
+    /// Test only: says with `runs` whether an ADE's app runs, instead of asking this computer.
+    #[cfg(test)]
+    fn with_running(mut self, runs: Runs) -> Core {
+        self.runs = runs;
         self
     }
 
@@ -2141,7 +2155,9 @@ impl Core {
     /// token keeps its alias and gets the background token as its `User`.
     ///
     /// `connect`: the open ends an Install, a Reconnect or a create. Those show the next step
-    /// again after the user clicked Done on it; an Open of a sandbox that has the ADE does not.
+    /// again after the user clicked Done on it, and leave an SSH host ADE's app that already
+    /// runs where it is. An Open of a sandbox that has the ADE does neither: it brings the app
+    /// to the front.
     async fn open_link(
         self: &Arc<Self>,
         ade: Ade,
@@ -2226,7 +2242,13 @@ impl Core {
                 if shown {
                     self.show_next_step(account, step, connect)?;
                 }
-                let opened = self.open_with(account, &app.to_string_lossy(), None);
+                // An Install, a Reconnect or a create leaves an app that already runs where it
+                // is: the user is at work in it, and the step's Open brings it to the front.
+                let opened = if connect && self.app_runs(ade, &app).await {
+                    Ok(())
+                } else {
+                    self.open_with(account, &app.to_string_lossy(), None)
+                };
                 if opened.is_err() && shown {
                     // The app did not start: the step names nothing the user can do.
                     self.drop_next_step(account, id, ade);
@@ -2543,6 +2565,34 @@ impl Core {
                 i.data.steps_done.insert((id.to_string(), ade));
             }
         });
+    }
+
+    /// Open on a next step: an SSH host ADE's app comes to the front (Orca, Paseo), which an
+    /// Install leaves where it is when it already runs, and a host ADE's app opens its host
+    /// setup again (Paradev). Only in the ADE's own app, found and checked now.
+    pub async fn open_next_step_app(self: &Arc<Self>, ade: Ade) -> Res<()> {
+        let account = match self.signed_in() {
+            Ok((_, account)) => account,
+            Err(e) => return self.settle(Err(e)),
+        };
+        let r = async {
+            let app = self.checked_app(ade).await?;
+            match ade.open() {
+                Open::SshHost(_) => self.open_with(account, &app.to_string_lossy(), None),
+                Open::Host(h) => self.open_with(account, h.setup_link, Some(&app)),
+                _ => Err(ErrorView::other(format!("{} has no next step", ade.name()))),
+            }
+        }
+        .await;
+        self.settle_in(account, r)
+    }
+
+    /// Whether `ade`'s app at `app` runs now, read off the async runtime.
+    async fn app_runs(&self, ade: Ade, app: &Path) -> bool {
+        let (runs, app) = (self.runs.clone(), app.to_path_buf());
+        tokio::task::spawn_blocking(move || runs(ade, &app))
+            .await
+            .unwrap_or(false)
     }
 
     /// Sets how the app shows a hidden popover without the focus. Once, at startup.
@@ -7382,6 +7432,8 @@ mod tests {
         core: Arc<Core>,
         opened: Arc<Mutex<Vec<String>>>,
         app: PathBuf,
+        /// Whether the test's Orca runs; it does not until the test says so.
+        running: Arc<std::sync::atomic::AtomicBool>,
         home: tempfile::TempDir,
         _dir: tempfile::TempDir,
     }
@@ -7419,15 +7471,23 @@ mod tests {
             home.path().to_path_buf(),
         );
         let at = app.clone();
-        let core = Arc::new(core.with_apps(
-            Arc::new(move |ade| (found && ade == Ade::Orca).then(|| at.clone())),
-            verify,
-        ));
+        let running = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let runs = running.clone();
+        let core = Arc::new(
+            core.with_apps(
+                Arc::new(move |ade| (found && ade == Ade::Orca).then(|| at.clone())),
+                verify,
+            )
+            .with_running(Arc::new(move |_, _| {
+                runs.load(std::sync::atomic::Ordering::SeqCst)
+            })),
+        );
         sign_in_as(&core, base, 7);
         OrcaCore {
             core,
             opened,
             app,
+            running,
             home,
             _dir: dir,
         }
@@ -8854,6 +8914,81 @@ mod tests {
         sign_in_as(&o.core, &base, 8);
         assert!(o.core.state().next_steps.is_empty());
         o.core.probes_settled().await;
+    }
+
+    #[tokio::test]
+    async fn a_connect_leaves_a_running_orca_where_it_is_and_its_step_opens_it() {
+        let (_server, base) = cmux_server(serde_json::json!({"instabox-bridge": "t3"})).await;
+        let o = orca_core(&base, OrcaHere::Real);
+        o.running.store(true, std::sync::atomic::Ordering::SeqCst);
+        o.core
+            .update(|i| i.state.set_desktop(Ade::Orca, Some("1.4.269".into())));
+        o.core.refresh(false).await;
+        o.core.connect_sandbox("m1", Some(Ade::Orca)).await.unwrap();
+        assert_eq!(o.core.state().next_steps, [orca_step("m1")]);
+        // The host is written, but the user's Orca is not brought to the front.
+        assert!(hosts_of(o.home.path()).contains("Host instabox-dev-1\n"));
+        assert!(o.opened.lock().unwrap().is_empty());
+        // The step's Open brings it, and the step stays.
+        o.core.open_next_step_app(Ade::Orca).await.unwrap();
+        assert_eq!(*o.opened.lock().unwrap(), [o.app.display().to_string()]);
+        assert_eq!(o.core.state().next_steps, [orca_step("m1")]);
+        o.core.probes_settled().await;
+    }
+
+    #[tokio::test]
+    async fn open_of_a_sandbox_with_orca_brings_a_running_orca_to_the_front() {
+        let (_server, base) = cmux_server(orca_mark()).await;
+        let o = orca_core(&base, OrcaHere::Real);
+        o.running.store(true, std::sync::atomic::Ordering::SeqCst);
+        o.core.refresh(false).await;
+        o.core.open_in_ade("m1", Some(Ade::Orca)).await.unwrap();
+        assert_eq!(*o.opened.lock().unwrap(), [o.app.display().to_string()]);
+        o.core.probes_settled().await;
+    }
+
+    #[tokio::test]
+    async fn a_connect_starts_an_orca_that_does_not_run() {
+        let (_server, base) = cmux_server(serde_json::json!({"instabox-bridge": "t3"})).await;
+        let o = orca_core(&base, OrcaHere::Real);
+        o.core
+            .update(|i| i.state.set_desktop(Ade::Orca, Some("1.4.269".into())));
+        o.core.refresh(false).await;
+        o.core.connect_sandbox("m1", Some(Ade::Orca)).await.unwrap();
+        // Orca reads the host when it starts.
+        assert_eq!(*o.opened.lock().unwrap(), [o.app.display().to_string()]);
+    }
+
+    #[tokio::test]
+    async fn open_on_a_step_opens_only_the_verified_app() {
+        let (_server, base) = cmux_server(orca_mark()).await;
+        let bad = orca_core(&base, OrcaHere::BadSignature);
+        bad.core.refresh(false).await;
+        bad.core
+            .update(|i| i.state.next_steps = vec![orca_step("m1")]);
+        let r = bad.core.open_next_step_app(Ade::Orca).await;
+        assert_eq!(
+            r.unwrap_err().message,
+            "Could not verify the Orca app. Install it again from its official download."
+        );
+        assert!(bad.opened.lock().unwrap().is_empty());
+        assert!(bad.core.state().error.is_some(), "the error shows");
+    }
+
+    #[tokio::test]
+    async fn open_on_the_paradev_step_opens_its_host_set_up_again() {
+        let (_server, base) = paradev_server(serde_json::json!({}), "inactive").await;
+        let p = paradev_core(&base, CmuxHere::Real);
+        p.core.refresh(false).await;
+        p.core
+            .connect_sandbox("m1", Some(Ade::Paradev))
+            .await
+            .unwrap();
+        p.core.open_next_step_app(Ade::Paradev).await.unwrap();
+        let setup = format!("superset://settings/hosts in {}", p.app.display());
+        assert_eq!(*p.opened.lock().unwrap(), [setup.clone(), setup]);
+        // Nothing more is copied: the address the set-up copied is the one to paste.
+        assert_eq!(p.copied.lock().unwrap().len(), 1);
     }
 
     /// Counts how often a next step showed the hidden popover on `core`.

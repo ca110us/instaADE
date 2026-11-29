@@ -1,6 +1,7 @@
 //! Runs a local command with a deadline, so a stuck CLI cannot hang the app.
 
 use std::ffi::OsStr;
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -109,6 +110,46 @@ fn run(mut cmd: Command, input: Option<&[u8]>, timeout: Duration) -> Result<Capt
     let o = out.lock().unwrap().clone();
     let e = err.lock().unwrap().clone();
     Ok((status.code(), o, e))
+}
+
+/// The running apps with the bundle identifier `identifier`, each with its bundle. macOS only.
+/// Only apps count: a program of the bundle that runs without being one, such as a helper or a
+/// command-line tool run from the bundle, is not listed.
+#[cfg(target_os = "macos")]
+pub fn running_apps(
+    identifier: &str,
+) -> Vec<(
+    PathBuf,
+    objc2::rc::Retained<objc2_app_kit::NSRunningApplication>,
+)> {
+    use objc2_app_kit::NSRunningApplication;
+    use objc2_foundation::NSString;
+    let apps = NSRunningApplication::runningApplicationsWithBundleIdentifier(&NSString::from_str(
+        identifier,
+    ));
+    apps.iter()
+        .filter_map(|app| {
+            let path = app.bundleURL()?.path()?;
+            Some((PathBuf::from(path.to_string()), app))
+        })
+        .collect()
+}
+
+/// The bundles of the running apps with the bundle identifier `identifier` (`running_apps`).
+/// None outside macOS.
+pub fn running_bundles(identifier: &str) -> Vec<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        running_apps(identifier)
+            .into_iter()
+            .map(|(b, _)| b)
+            .collect()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = identifier;
+        Vec::new()
+    }
 }
 
 #[cfg(all(test, unix))]
