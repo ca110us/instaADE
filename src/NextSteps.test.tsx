@@ -137,3 +137,31 @@ test("next steps: a new one scrolls into view, and going back to the list does n
   act(() => emit({ ...state, nextSteps: [paradev] }));
   expect(scroll).toHaveBeenCalledTimes(1);
 });
+
+
+test("next steps: Escape hides the popover, unless an open menu takes it first", async () => {
+  show([paseo]);
+  await screen.findByText("name-a");
+  await userEvent.keyboard("{Escape}");
+  expect(invoke.mock.calls.filter((c) => c[0] === "hide_popover")).toHaveLength(1);
+  await userEvent.click(screen.getByRole("button", { name: "More actions for name-a" }));
+  await userEvent.keyboard("{Escape}");
+  expect(screen.queryByRole("menu")).toBeNull();
+  expect(invoke.mock.calls.filter((c) => c[0] === "hide_popover")).toHaveLength(1);
+});
+
+test("next steps: leaving the screen that shows a step lets the popover hide on blur again", async () => {
+  show([paseo]);
+  const released = () => invoke.mock.calls.filter((c) => c[0] === "release_popover").length;
+  await screen.findByText("name-a");
+  // The details of its sandbox show the step too: the hold stays.
+  await userEvent.click(screen.getByText("name-a"));
+  await userEvent.click(screen.getByRole("button", { name: "Back to sandboxes" }));
+  expect(released()).toBe(0);
+  // Settings and another sandbox's details show no step.
+  await userEvent.click(screen.getByRole("button", { name: "Settings" }));
+  expect(released()).toBe(1);
+  await userEvent.click(screen.getByRole("button", { name: "Back to sandboxes" }));
+  await userEvent.click(screen.getByText("name-e"));
+  expect(released()).toBe(2);
+});

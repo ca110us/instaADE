@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { connectSandbox, createSandbox, getState, onState, openInAde, toErrorView } from "./api";
+import { connectSandbox, createSandbox, getState, hidePopover, onState, openInAde, releasePopover, toErrorView } from "./api";
 import type { Mode } from "./ades";
 import { agentKey } from "./common";
 import type { AgentCache, OnAgentStatus } from "./common";
@@ -55,6 +55,19 @@ export default function App({ showHero = false }: { showHero?: boolean }) {
       off?.();
     };
   }, []);
+
+  // Escape hides the popover, as a click elsewhere does, also while a new next step holds it
+  // open. An open menu or dialog takes Escape first.
+  const escapeTaken = !!menu || switcher || !!state?.t3Switch;
+  useEffect(() => {
+    if (escapeTaken) return;
+    const key = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented) return;
+      hidePopover().catch(() => {});
+    };
+    document.addEventListener("keydown", key);
+    return () => document.removeEventListener("keydown", key);
+  }, [escapeTaken]);
 
   // A next step that just came scrolls into view, such as one on a row far down the list.
   // Steps that were there already do not, so going back from a sandbox's details keeps the
@@ -128,6 +141,10 @@ export default function App({ showHero = false }: { showHero?: boolean }) {
     setNotice(null);
     setMenu(null);
     setSwitcher(false);
+    // A new step holds the popover open only while it is on the screen: the list, or the
+    // details of its sandbox.
+    const showsStep = v.name === "list" || (v.name === "details" && state.nextSteps.some((s) => s.sandboxId === v.id));
+    if (!showsStep) releasePopover().catch(() => {});
     setView(v);
   };
   const back = () => go({ name: "list" });

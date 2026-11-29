@@ -102,6 +102,18 @@ pub fn dismiss_next_step(core: Shared<'_>, id: String, ade: Ade) {
     core.dismiss_next_step(&id, ade);
 }
 
+/// Hides the popover at Escape, also while a next step holds it.
+#[tauri::command]
+pub fn hide_popover(app: AppHandle) {
+    crate::tray::hide_popover(&app);
+}
+
+/// The user went to a screen without the step: the popover hides on blur again.
+#[tauri::command]
+pub fn release_popover(core: Shared<'_>) {
+    core.release_popover();
+}
+
 /// A new pairing link for a connected sandbox, opened in the ADE's app.
 #[tauri::command]
 pub async fn pair_again(core: Shared<'_>, id: String, ade: Option<Ade>) -> Res<()> {

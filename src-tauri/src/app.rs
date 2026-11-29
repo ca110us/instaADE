@@ -230,6 +230,11 @@ pub struct Data {
     /// step no more; an Install or Reconnect shows it again. Kept while the app runs, for the
     /// signed-in account.
     pub steps_done: HashSet<(String, Ade)>,
+    /// The next steps that hold the popover open when it loses focus: each came with an
+    /// Install, a Reconnect or a create while the popover showed, and the user has not hidden
+    /// the popover since. The ADE's app takes the focus right after, and the step must stay in
+    /// sight while the user follows it.
+    pub steps_holding: HashSet<(String, Ade)>,
 }
 
 impl Data {
@@ -821,6 +826,9 @@ pub struct Core {
     /// The T3 local proxy, with the gate `INSTAADE_T3_PROXY` gave at startup. Set at startup
     /// unless that turns it off.
     t3_proxy: OnceLock<(Arc<t3proxy::Hub>, t3proxy::Gate)>,
+    /// Shows the popover when it is hidden, without taking the focus. Set once, at startup;
+    /// a test that does not set it shows nothing.
+    show_popover: OnceLock<Arc<dyn Fn() + Send + Sync>>,
     /// Test only: the probe installs Opens started, so a test can wait for them.
     #[cfg(test)]
     probe_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
@@ -955,6 +963,7 @@ impl Core {
             ordinary_logged: std::sync::atomic::AtomicBool::new(false),
             probing: Mutex::new(HashSet::new()),
             t3_proxy: OnceLock::new(),
+            show_popover: OnceLock::new(),
             #[cfg(test)]
             probe_tasks: Mutex::new(Vec::new()),
             #[cfg(test)]
@@ -2200,24 +2209,29 @@ impl Core {
                 if let Some(address) = &address {
                     self.copy_address(ade, address.clone()).await;
                 }
-                self.open_with(account, &app.to_string_lossy(), None)?;
                 let done = self
                     .read_in(account, |i| {
                         i.data.steps_done.contains(&(id.to_string(), ade))
                     })
                     .ok_or_else(account_changed)?;
-                if connect || !done {
-                    self.show_next_step(
-                        account,
-                        NextStepView {
-                            sandbox_id: id.to_string(),
-                            ade,
-                            alias: Some(alias),
-                            address,
-                        },
-                    )?;
+                // The step shows before the app takes the focus, so a step that holds the
+                // popover holds it from then on.
+                let step = NextStepView {
+                    sandbox_id: id.to_string(),
+                    ade,
+                    alias: Some(alias),
+                    address,
+                };
+                let shown = connect || !done;
+                if shown {
+                    self.show_next_step(account, step, connect)?;
                 }
-                Ok(())
+                let opened = self.open_with(account, &app.to_string_lossy(), None);
+                if opened.is_err() && shown {
+                    // The app did not start: the step names nothing the user can do.
+                    self.drop_next_step(account, id, ade);
+                }
+                opened
             }
             Open::Pair(_) => Err(ErrorView::other(format!("{} opens by pairing", ade.name()))),
             Open::Host(_) => Err(host_not_link(ade)),
@@ -2325,16 +2339,20 @@ impl Core {
         .map_err(|e| ErrorView::other(e.to_string()))?
         .ok_or_else(account_changed)?
         .map_err(ErrorView::other)?;
-        self.open_with(account, h.setup_link, Some(&app))?;
-        self.show_next_step(
-            account,
-            NextStepView {
-                sandbox_id: id.to_string(),
-                ade,
-                alias: None,
-                address: None,
-            },
-        )
+        // Only a connect gets here, so the step holds the popover. It shows before the app
+        // takes the focus.
+        let step = NextStepView {
+            sandbox_id: id.to_string(),
+            ade,
+            alias: None,
+            address: None,
+        };
+        self.show_next_step(account, step, true)?;
+        let opened = self.open_with(account, h.setup_link, Some(&app));
+        if opened.is_err() {
+            self.drop_next_step(account, id, ade);
+        }
+        opened
     }
 
     /// Opens a terminal ADE (Herdr) on sandbox `id`: the user's terminal opens with an SSH
@@ -2483,20 +2501,36 @@ impl Core {
     /// that began under `account`. It stays until the user clicks Done (`dismiss_next_step`),
     /// the sandbox goes or the account changes. An error when the account changed: nothing
     /// shows then.
-    fn show_next_step(&self, account: u64, step: NextStepView) -> Res<()> {
+    ///
+    /// `connect`: the step comes with an Install, a Reconnect or a create, which the user
+    /// started and may have left for another window while it ran. The step then holds the
+    /// popover (`holds_popover`), and a hidden popover shows, without taking the focus, so the
+    /// step is in sight without a hunt for the icon and the user's typing stays where it is. A
+    /// plain Open neither shows nor holds it.
+    fn show_next_step(&self, account: u64, step: NextStepView, connect: bool) -> Res<()> {
         self.update_in(account, |i| {
             let key = (step.sandbox_id.clone(), step.ade);
             i.data.steps_done.remove(&key);
             i.state.next_steps.retain(|s| !s.is(&key.0, key.1));
             i.state.next_steps.push(step);
+            if connect {
+                i.data.steps_holding.insert(key);
+            }
         })
-        .ok_or_else(account_changed)
+        .ok_or_else(account_changed)?;
+        if let Some(show) = self.show_popover.get().filter(|_| connect) {
+            show();
+        }
+        Ok(())
     }
 
     /// Takes the next step in `ade` off sandbox `id`, for a flow that began under `account`:
-    /// the step is done (Paradev's host runs).
+    /// the step is done (Paradev's host runs), or its app did not start.
     fn drop_next_step(&self, account: u64, id: &str, ade: Ade) {
-        self.update_in(account, |i| i.state.next_steps.retain(|s| !s.is(id, ade)));
+        self.update_in(account, |i| {
+            i.state.next_steps.retain(|s| !s.is(id, ade));
+            i.data.steps_holding.remove(&(id.to_string(), ade));
+        });
     }
 
     /// Done on the next step in `ade` on sandbox `id`. An Open of that sandbox in that ADE
@@ -2505,9 +2539,32 @@ impl Core {
         self.update(|i| {
             if i.state.next_steps.iter().any(|s| s.is(id, ade)) {
                 i.state.next_steps.retain(|s| !s.is(id, ade));
+                i.data.steps_holding.remove(&(id.to_string(), ade));
                 i.data.steps_done.insert((id.to_string(), ade));
             }
         });
+    }
+
+    /// Sets how the app shows a hidden popover without the focus. Once, at startup.
+    pub fn set_show_popover(&self, show: Arc<dyn Fn() + Send + Sync>) {
+        let _ = self.show_popover.set(show);
+    }
+
+    /// Whether the popover stays when it loses focus: a step that holds it still shows on a
+    /// sandbox of the list.
+    pub fn holds_popover(&self) -> bool {
+        let i = self.lock();
+        let shows = |(id, ade): &(String, Ade)| {
+            i.state.next_steps.iter().any(|s| s.is(id, *ade))
+                && i.state.sandboxes.iter().any(|m| &m.id == id)
+        };
+        i.data.steps_holding.iter().any(shows)
+    }
+
+    /// The user hid the popover: from now on it hides again when it loses focus. The steps
+    /// stay on their sandboxes.
+    pub fn release_popover(&self) {
+        self.lock().data.steps_holding.clear();
     }
 
     /// Adds the sandbox to the set the user connected from this computer, on disk and in
@@ -2759,6 +2816,7 @@ impl Core {
                 i.data.desktop_behind.remove(id);
                 i.data.open_probes.retain(|(m, _), _| m != id);
                 i.data.steps_done.retain(|(m, _)| m != id);
+                i.data.steps_holding.retain(|(m, _)| m != id);
                 i.state.next_steps.retain(|s| s.sandbox_id != id);
                 // A progress of this sandbox can only retry a sandbox that is gone.
                 let of_this = i.state.progress.as_ref().map(|p| p.machine_id.as_deref());
@@ -3040,6 +3098,7 @@ mod tests {
             connected_user: Some(7),
             open_probes: HashMap::new(),
             steps_done: HashSet::new(),
+            steps_holding: HashSet::new(),
         }
     }
 
@@ -8738,9 +8797,16 @@ mod tests {
         let core = Arc::new(core);
         sign_in_as(&core, &base, 7);
         core.refresh(false).await;
-        let r = core.open_in_ade("m1", Some(Ade::Orca)).await;
-        assert_eq!(r.unwrap_err().message, "no such app");
-        assert!(core.state().next_steps.is_empty());
+        for r in [
+            core.open_in_ade("m1", Some(Ade::Orca)).await,
+            core.connect_sandbox("m1", Some(Ade::Orca)).await,
+        ] {
+            assert_eq!(r.unwrap_err().message, "no such app");
+            // The step named an app that did not open: it is gone, and nothing holds the
+            // popover.
+            assert!(core.state().next_steps.is_empty());
+            assert!(!core.holds_popover());
+        }
     }
 
     #[tokio::test]
@@ -8781,11 +8847,123 @@ mod tests {
         assert!(o.core.state().next_steps.is_empty());
         assert!(o.core.lock().data.steps_done.is_empty());
         // A flow that began before the sign-out writes no step for the next account.
-        let late = o.core.show_next_step(account, orca_step("m1"));
+        let count = count_shows(&o.core);
+        let late = o.core.show_next_step(account, orca_step("m1"), true);
         assert_eq!(late, Err(account_changed()));
+        assert_eq!(shows(&count), 0, "nothing shows for the old account");
         sign_in_as(&o.core, &base, 8);
         assert!(o.core.state().next_steps.is_empty());
         o.core.probes_settled().await;
+    }
+
+    /// Counts how often a next step showed the hidden popover on `core`.
+    fn count_shows(core: &Arc<Core>) -> Arc<std::sync::atomic::AtomicUsize> {
+        let shows = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = shows.clone();
+        core.set_show_popover(Arc::new(move || {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }));
+        shows
+    }
+
+    fn shows(count: &std::sync::atomic::AtomicUsize) -> usize {
+        count.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// `orca_core` on a sandbox marked with Orca, signed in and listed, that counts how often a
+    /// next step showed the hidden popover.
+    async fn orca_core_counting() -> (
+        OrcaCore,
+        Arc<std::sync::atomic::AtomicUsize>,
+        wiremock::MockServer,
+    ) {
+        let (server, base) = cmux_server(orca_mark()).await;
+        let o = orca_core(&base, OrcaHere::Real);
+        let count = count_shows(&o.core);
+        o.core
+            .update(|i| i.state.set_desktop(Ade::Orca, Some("1.4.269".into())));
+        o.core.refresh(false).await;
+        (o, count, server)
+    }
+
+    #[tokio::test]
+    async fn a_step_of_a_connect_shows_and_holds_the_popover_until_the_user_hides_it() {
+        // Also a create that ends while the user works elsewhere: the step must be in sight.
+        let (o, count, _server) = orca_core_counting().await;
+        assert!(!o.core.holds_popover());
+        o.core.connect_sandbox("m1", Some(Ade::Orca)).await.unwrap();
+        assert!(o.core.holds_popover(), "Orca takes the focus");
+        assert_eq!(shows(&count), 1);
+        // The user hides the popover: the step stays, and the popover hides on blur again.
+        o.core.release_popover();
+        assert!(!o.core.holds_popover());
+        assert_eq!(o.core.state().next_steps, [orca_step("m1")]);
+        // A new connect shows and holds it again, and Done on its step lets it go.
+        o.core.connect_sandbox("m1", Some(Ade::Orca)).await.unwrap();
+        assert!(o.core.holds_popover());
+        assert_eq!(shows(&count), 2);
+        o.core.dismiss_next_step("m1", Ade::Orca);
+        assert!(!o.core.holds_popover());
+    }
+
+    #[tokio::test]
+    async fn a_plain_open_neither_shows_nor_holds_the_popover() {
+        // Also after a restart, when the step shows again on the first Open.
+        let (o, count, _server) = orca_core_counting().await;
+        o.core.open_in_ade("m1", Some(Ade::Orca)).await.unwrap();
+        assert_eq!(o.core.state().next_steps, [orca_step("m1")]);
+        assert!(!o.core.holds_popover());
+        assert_eq!(shows(&count), 0);
+        o.core.probes_settled().await;
+    }
+
+    #[tokio::test]
+    async fn only_a_step_on_a_listed_sandbox_holds_the_popover() {
+        let (o, _count, _server) = orca_core_counting().await;
+        o.core.connect_sandbox("m1", Some(Ade::Orca)).await.unwrap();
+        assert!(o.core.holds_popover());
+        // Another workspace shows: its list has no m1, so no step is in sight to hold for.
+        o.core.update(|i| i.state.sandboxes.clear());
+        assert!(!o.core.holds_popover());
+    }
+
+    #[tokio::test]
+    async fn sign_out_and_delete_let_the_popover_go() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let (o, _count, server) = orca_core_counting().await;
+        Mock::given(method("DELETE"))
+            .and(path("/v1/machines/m1"))
+            .respond_with(ResponseTemplate::new(202).set_body_json(serde_json::json!({
+                "id": "op9", "machineId": "m1", "type": "delete", "state": "succeeded",
+                "machine": null
+            })))
+            .mount(&server)
+            .await;
+        o.core.connect_sandbox("m1", Some(Ade::Orca)).await.unwrap();
+        o.core.delete("m1").await.unwrap();
+        assert!(!o.core.holds_popover());
+        assert!(o.core.lock().data.steps_holding.is_empty());
+        o.core.refresh(false).await;
+        o.core.connect_sandbox("m1", Some(Ade::Orca)).await.unwrap();
+        assert!(o.core.holds_popover());
+        o.core.sign_out().await.unwrap();
+        assert!(!o.core.holds_popover());
+        assert!(o.core.lock().data.steps_holding.is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_set_up_in_paradev_holds_the_popover() {
+        let (_server, base) = paradev_server(serde_json::json!({}), "inactive").await;
+        let p = paradev_core(&base, CmuxHere::Real);
+        let count = count_shows(&p.core);
+        p.core.refresh(false).await;
+        p.core
+            .connect_sandbox("m1", Some(Ade::Paradev))
+            .await
+            .unwrap();
+        assert!(p.core.holds_popover(), "Paradev takes the focus");
+        assert_eq!(shows(&count), 1);
     }
 
     #[test]

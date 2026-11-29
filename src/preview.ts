@@ -91,6 +91,10 @@ export async function invokePreview(command: string, args: Record<string, unknow
     case "delete":
       state = { ...state, sandboxes: state.sandboxes.filter((s) => s.id !== args.id), nextSteps: state.nextSteps.filter((n) => n.sandboxId !== args.id) };
       break;
+    // The preview has no popover to hide.
+    case "hide_popover":
+    case "release_popover":
+      return undefined;
     case "dismiss_next_step":
       state = { ...state, nextSteps: state.nextSteps.filter((n) => !(n.sandboxId === args.id && n.ade === args.ade)) };
       break;
