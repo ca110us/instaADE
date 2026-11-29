@@ -7231,8 +7231,9 @@ mod tests {
         }
     }
 
-    const ORCA_NOTICE: &str = "In Orca, open Settings, then SSH Hosts. Click Import if \
-                               instabox-dev-1 is not listed, then connect it and open /data/home.";
+    const ORCA_NOTICE: &str = "In Orca, open Settings, then SSH Hosts. Click Sync ~/.ssh/config \
+                               if instabox-dev-1 is not listed, then connect it and open \
+                               /data/home.";
 
     fn hosts_of(home: &Path) -> String {
         std::fs::read_to_string(ssh_config::hosts_path(home)).unwrap_or_default()
